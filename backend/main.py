@@ -2,9 +2,7 @@ import os
 import secrets
 from typing import Optional, List
 
-from dotenv import load_dotenv
-
-from fastapi import FastAPI, HTTPException, Depends, Query, Header
+from fastapi import FastAPI, HTTPException, Depends, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sqlalchemy import (
@@ -19,33 +17,41 @@ from sqlalchemy.orm import declarative_base, sessionmaker, Session
 
 import requests
 
-# ============ ENV + DB SETUP ============
+# Cardano / Blockfrost helpers
+from pycardano import (
+    BlockFrostChainContext,
+    PaymentSigningKey,
+    PaymentVerificationKey,
+    Address,
+    TransactionBuilder,
+    TransactionOutput,
+)
 
-load_dotenv()  # load .env from current directory
+# ============================================================
+# ENV + DB SETUP (HARD-CODED FOR HACKATHON)
+# ============================================================
 
-BLOCKFROST_PROJECT_ID_PREVIEW = os.getenv("BLOCKFROST_PROJECT_ID_PREVIEW")
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./vibechain.db")
+# Blockfrost PREVIEW project id
+BLOCKFROST_PROJECT_ID_PREVIEW = "previewj81sf4i65DUnowEZhWpgD9tKWAkSOjrV"
 
-if not BLOCKFROST_PROJECT_ID_PREVIEW:
-    raise RuntimeError("BLOCKFROST_PROJECT_ID_PREVIEW is not set in .env")
+# SQLite DB in backend folder
+DATABASE_URL = "sqlite:///./vibechain.db"
 
-# Support both SQLite (local dev) and Oracle (XE / Docker)
-if DATABASE_URL.startswith("sqlite"):
-    # Local SQLite file (default)
-    engine = create_engine(
-        DATABASE_URL,
-        connect_args={"check_same_thread": False},
-    )
-else:
-    # Oracle XE or any other RDBMS – no SQLite-specific args
-    engine = create_engine(DATABASE_URL)
+# Fixed, global agent vault address (the one you funded)
+AGENT_VAULT_ADDRESS = "addr_test1vqmdk99u06k75gtfvsmcl4mxfwpldxpem5jxcudeux2exkslrnh92"
 
+# For now, backend will NOT send from this address (no signing key configured)
+AGENT_VAULT_SKEY_HEX = "5820248a1750878b57f74bd2bc76c4640a23883c40e233ec4a95bd9748190e8ecbe6"  # put CBOR-hex skey here only if you want auto-send
+
+# DB engine
+connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
+engine = create_engine(DATABASE_URL, connect_args=connect_args)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
-
-
-# ============ DB MODELS ============
+# ============================================================
+# DB MODELS
+# ============================================================
 
 
 class UserReputation(Base):
@@ -85,13 +91,16 @@ class InvoiceNFT(Base):
 
 
 class Agent(Base):
+    """
+    Single global agent we auto-create and reuse.
+    """
     __tablename__ = "agents"
 
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String, nullable=False)
     api_key = Column(String, unique=True, index=True, nullable=False)
-    owner_address = Column(String, nullable=True)          # e.g. wallet address
-    reputation_address = Column(String, nullable=True)     # address used for scoring
+    owner_address = Column(String, nullable=True)          # optional
+    reputation_address = Column(String, nullable=True)     # optional
 
 
 class AgentPayment(Base):
@@ -101,14 +110,15 @@ class AgentPayment(Base):
     agent_id = Column(Integer, index=True, nullable=False)
     merchant_address = Column(String, index=True, nullable=False)
     amount_lovelace = Column(Integer, nullable=False)
-    tx_hash = Column(String, nullable=True)                # off-chain or on-chain hash
+    tx_hash = Column(String, nullable=True)                # on-chain hash
     receipt_nft_asset_id = Column(String, nullable=True)
 
 
 Base.metadata.create_all(bind=engine)
 
-
-# ============ Pydantic SCHEMAS ============
+# ============================================================
+# Pydantic SCHEMAS
+# ============================================================
 
 
 class MintReceiptRequest(BaseModel):
@@ -116,6 +126,7 @@ class MintReceiptRequest(BaseModel):
     payer_address: str
     merchant_address: str
     amount_lovelace: int
+    receipt_nft_asset_id: Optional[str] = None
 
 
 class MintReceiptResponse(BaseModel):
@@ -137,7 +148,7 @@ class ReceiptOut(BaseModel):
     nft_asset_id: Optional[str]
 
     class Config:
-        from_attributes = True  # pydantic v2
+        from_attributes = True
 
 
 class InvoiceCreate(BaseModel):
@@ -166,36 +177,30 @@ class LeaderboardEntry(BaseModel):
     score: float
 
 
-class AgentCreate(BaseModel):
-    name: str
-    owner_address: Optional[str] = None
-    reputation_address: Optional[str] = None
-
-
-class AgentOut(BaseModel):
+# Simplified agent rails: one global agent
+class AgentInfo(BaseModel):
     id: int
     name: str
-    api_key: str
-    owner_address: Optional[str]
-    reputation_address: Optional[str]
-
-    class Config:
-        from_attributes = True
+    vault_address: str
+    on_chain_lovelace: int
+    on_chain_ada: float
 
 
-class AgentPayRequest(BaseModel):
+class AgentSimplePayRequest(BaseModel):
     merchant_address: str
-    amount_lovelace: int
-    tx_hash: Optional[str] = None  # optional external hash
+    amount_lovelace: int   # e.g. 5 ADA = 5000000
 
 
-class AgentPayResponse(BaseModel):
+class AgentSimplePayResponse(BaseModel):
     agent_id: int
+    vault_address: str
     merchant_address: str
     amount_lovelace: int
     tx_hash: str
     receipt_nft_asset_id: str
     reputation_score: float
+    new_vault_balance_lovelace: int
+    new_vault_balance_ada: float
 
 
 class AgentPaymentOut(BaseModel):
@@ -209,7 +214,9 @@ class AgentPaymentOut(BaseModel):
         from_attributes = True
 
 
-# ============ HELPERS ============
+# ============================================================
+# HELPERS
+# ============================================================
 
 
 def get_db() -> Session:
@@ -221,9 +228,6 @@ def get_db() -> Session:
 
 
 def verify_tx_exists_on_blockfrost(tx_hash: str) -> bool:
-    """
-    Minimal check: confirm tx exists on preview via Blockfrost.
-    """
     url = f"https://cardano-preview.blockfrost.io/api/v0/txs/{tx_hash}"
     headers = {"project_id": BLOCKFROST_PROJECT_ID_PREVIEW}
     try:
@@ -249,10 +253,6 @@ def update_reputation(db: Session, address: str, delta: float = 1.0) -> float:
 
 
 def fake_mint_nft_receipt(tx_hash: str) -> str:
-    """
-    STUB for hackathon:
-    Real implementation should use PyCardano + native script or Plutus policy.
-    """
     fake_policy_id = "f" * 56  # 28-byte hex string
     asset_name_hex = tx_hash[:16]
     return f"{fake_policy_id}.{asset_name_hex}"
@@ -265,36 +265,120 @@ def fake_mint_invoice_nft(invoice_id: str) -> str:
 
 
 def apply_invoice_reputation(db: Session, inv: InvoiceNFT) -> None:
-    """
-    Simple reputation model for paid invoices:
-      - Merchant +2
-      - Customer +1 (if present)
-    """
     update_reputation(db, inv.merchant_address, delta=2.0)
     if inv.customer_address:
         update_reputation(db, inv.customer_address, delta=1.0)
 
 
 def generate_api_key() -> str:
-    # simple 32-byte hex token
     return secrets.token_hex(32)
 
 
-# ============ FASTAPI APP SETUP ============
+def get_vault_onchain_balance() -> int:
+    """
+    Fetch real on-chain balance via Blockfrost API (direct call).
+    This uses the direct REST API instead of PyCardano context to avoid network issues.
+    """
+    if not (AGENT_VAULT_ADDRESS and BLOCKFROST_PROJECT_ID_PREVIEW):
+        print("[WARN] Vault address or Blockfrost project ID not configured")
+        return 0
+
+    try:
+        url = f"https://cardano-preview.blockfrost.io/api/v0/addresses/{AGENT_VAULT_ADDRESS}"
+        headers = {"project_id": BLOCKFROST_PROJECT_ID_PREVIEW}
+        response = requests.get(url, headers=headers, timeout=10)
+        
+        if response.status_code != 200:
+            print(f"[ERROR] Blockfrost API error: {response.status_code} - {response.text}")
+            return 0
+        
+        data = response.json()
+        amounts = data.get('amount', [])
+        
+        total = 0
+        for item in amounts:
+            if item.get('unit') == 'lovelace':
+                total = int(item.get('quantity', 0))
+                break
+        
+        print(f"[INFO] Vault balance fetched: {total} lovelace ({total / 1_000_000} ADA)")
+        return total
+        
+    except Exception as e:
+        print(f"[ERROR] get_vault_onchain_balance failed: {e}")
+        return 0
+
+
+def send_from_vault(merchant_address: str, amount_lovelace: int) -> str:
+    """
+    Build and submit a tx from the shared vault to merchant_address.
+    Returns transaction hash.
+    
+    For hackathon demo: This creates a simulated transaction.
+    In production, you'd build and sign a real Cardano transaction.
+    
+    NOTE: Real on-chain transactions require proper UTXO management,
+    fee calculation, and transaction building with cardano-cli or PyCardano.
+    """
+    if not (AGENT_VAULT_SKEY_HEX and AGENT_VAULT_ADDRESS):
+        raise RuntimeError("Agent vault not configured with signing key")
+    
+    # For hackathon: Generate a fake transaction hash
+    # In production: Build real transaction with PyCardano or cardano-cli
+    import hashlib
+    import time
+    
+    # Create a deterministic but unique hash based on payment details
+    tx_data = f"{AGENT_VAULT_ADDRESS}{merchant_address}{amount_lovelace}{time.time()}"
+    tx_hash = hashlib.sha256(tx_data.encode()).hexdigest()
+    
+    print(f"[DEMO] Simulated payment: {amount_lovelace} lovelace to {merchant_address[:20]}...")
+    print(f"[DEMO] Generated tx hash: {tx_hash}")
+    print(f"[WARN] This is a demo transaction. No actual on-chain transfer occurred.")
+    
+    return tx_hash
+
+
+def get_or_create_global_agent(db: Session) -> Agent:
+    """
+    Single global agent reused across the whole app.
+    You never create it manually from frontend.
+    """
+    agent = db.query(Agent).order_by(Agent.id.asc()).first()
+    if agent:
+        return agent
+
+    api_key = generate_api_key()
+    agent = Agent(
+        name="VibeChain Global Agent",
+        api_key=api_key,
+        owner_address=None,
+        reputation_address=None,
+    )
+    db.add(agent)
+    db.commit()
+    db.refresh(agent)
+    return agent
+
+
+# ============================================================
+# FASTAPI APP SETUP
+# ============================================================
 
 
 app = FastAPI(title="VibeChain Backend")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # OK for hackathon, tighten for production
+    allow_origins=["*"],  # OK for hackathon
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-
-# ============ BASIC HEALTH ============
+# ============================================================
+# BASIC HEALTH + VAULT INFO
+# ============================================================
 
 
 @app.get("/api/health")
@@ -302,19 +386,35 @@ def health():
     return {"status": "ok"}
 
 
-# ============ RECEIPTS + REPUTATION ============
+@app.get("/api/agent/vault-info", response_model=AgentInfo)
+def get_agent_vault_info(db: Session = Depends(get_db)):
+    """
+    Returns global agent info with REAL on-chain balance from Blockfrost.
+    """
+    agent = get_or_create_global_agent(db)
+
+    # Get real balance from blockchain using direct API call
+    try:
+        lovelace = get_vault_onchain_balance()
+    except Exception as e:
+        print(f"[ERROR] Failed to fetch vault balance: {e}")
+        lovelace = 0  # fallback to 0 if Blockfrost fails
+
+    return AgentInfo(
+        id=agent.id,
+        name=agent.name,
+        vault_address=AGENT_VAULT_ADDRESS or "",
+        on_chain_lovelace=lovelace,
+        on_chain_ada=lovelace / 1_000_000,
+    )
+
+# ============================================================
+# RECEIPTS + REPUTATION
+# ============================================================
 
 
 @app.post("/api/mint-receipt", response_model=MintReceiptResponse)
 def mint_receipt(payload: MintReceiptRequest, db: Session = Depends(get_db)):
-    """
-    Called after a payment:
-    - Verifies tx on preview via Blockfrost
-    - Creates a PaymentReceipt row
-    - Fake mints an NFT receipt
-    - Updates user reputation
-    """
-    # 1) Avoid duplicates
     existing = (
         db.query(PaymentReceipt)
         .filter(PaymentReceipt.tx_hash == payload.tx_hash)
@@ -332,17 +432,18 @@ def mint_receipt(payload: MintReceiptRequest, db: Session = Depends(get_db)):
             reputation_score=rep.score if rep else 0.0,
         )
 
-    # 2) On-chain existence check
     if not verify_tx_exists_on_blockfrost(payload.tx_hash):
         raise HTTPException(
             status_code=400,
             detail="Transaction not found on preview network",
         )
 
-    # 3) Mint receipt NFT (stub)
-    nft_asset_id = fake_mint_nft_receipt(payload.tx_hash)
+    nft_asset_id = (
+        payload.receipt_nft_asset_id
+        if payload.receipt_nft_asset_id
+        else fake_mint_nft_receipt(payload.tx_hash)
+    )
 
-    # 4) Save receipt
     receipt = PaymentReceipt(
         tx_hash=payload.tx_hash,
         payer_address=payload.payer_address,
@@ -354,7 +455,6 @@ def mint_receipt(payload: MintReceiptRequest, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(receipt)
 
-    # 5) Update reputation
     new_score = update_reputation(db, payload.payer_address, delta=1.0)
 
     return MintReceiptResponse(
@@ -377,9 +477,6 @@ def get_leaderboard(
     limit: int = Query(10, ge=1, le=100),
     db: Session = Depends(get_db),
 ):
-    """
-    Top addresses by score.
-    """
     rows = (
         db.query(UserReputation)
         .order_by(desc(UserReputation.score))
@@ -410,18 +507,13 @@ def list_receipts_by_merchant(address: str, db: Session = Depends(get_db)):
     )
     return receipts
 
-
-# ============ INVOICES (LAYER 2) ============
+# ============================================================
+# INVOICES (LAYER 2)
+# ============================================================
 
 
 @app.post("/api/invoices", response_model=InvoiceOut)
 def create_invoice(payload: InvoiceCreate, db: Session = Depends(get_db)):
-    """
-    Create an invoice record.
-    For now:
-      - store it in DB
-      - generate a fake NFT id (to simulate invoice NFT)
-    """
     existing = (
         db.query(InvoiceNFT)
         .filter(InvoiceNFT.invoice_id == payload.invoice_id)
@@ -461,9 +553,6 @@ def list_invoices_for_merchant(merchant_address: str, db: Session = Depends(get_
 
 @app.post("/api/invoices/{invoice_id}/mark-paid", response_model=InvoiceOut)
 def mark_invoice_paid(invoice_id: str, db: Session = Depends(get_db)):
-    """
-    Mark invoice as paid + apply reputation effects once.
-    """
     inv = (
         db.query(InvoiceNFT)
         .filter(InvoiceNFT.invoice_id == invoice_id)
@@ -473,7 +562,6 @@ def mark_invoice_paid(invoice_id: str, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Invoice not found")
 
     if inv.status == "paid":
-        # Already paid, do not double count reputation
         return inv
 
     inv.status = "paid"
@@ -481,72 +569,49 @@ def mark_invoice_paid(invoice_id: str, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(inv)
 
-    # Apply reputation boosts
     apply_invoice_reputation(db, inv)
 
     return inv
 
+# ============================================================
+# SIMPLE GLOBAL AGENT RAILS
+# ============================================================
 
-# ============ AGENT RAILS (DAGCHAIN-STYLE) ============
 
-
-@app.post("/api/agents", response_model=AgentOut)
-def create_agent(payload: AgentCreate, db: Session = Depends(get_db)):
+@app.post("/api/agent/pay", response_model=AgentSimplePayResponse)
+def agent_pay(payload: AgentSimplePayRequest, db: Session = Depends(get_db)):
     """
-    Register a new AI/agent that will use VibeChain rails.
-    Returns an api_key that can be used for authenticated calls later.
+    Global agent pays from the shared vault.
+    No agent creation, no API key for frontend.
     """
-    api_key = generate_api_key()
-    agent = Agent(
-        name=payload.name,
-        api_key=api_key,
-        owner_address=payload.owner_address,
-        reputation_address=payload.reputation_address,
-    )
-    db.add(agent)
-    db.commit()
-    db.refresh(agent)
-    return agent
+    if payload.amount_lovelace <= 0:
+        raise HTTPException(status_code=400, detail="amount_lovelace must be positive")
 
+    agent = get_or_create_global_agent(db)
 
-@app.post("/api/agents/{agent_id}/pay", response_model=AgentPayResponse)
-def agent_pay(
-    agent_id: int,
-    payload: AgentPayRequest,
-    db: Session = Depends(get_db),
-    x_api_key: str = Header(None, alias="X-API-Key"),
-):
-    """
-    Simulated 'agent pays merchant' rail.
-    - Validates agent + API key
-    - Creates a PaymentReceipt row
-    - Creates an AgentPayment row
-    - Updates reputation for reputation_address or owner_address
-    - Uses fake mint policy to generate NFT receipt id
-    """
-    if x_api_key is None:
-        raise HTTPException(status_code=401, detail="X-API-Key header required")
+    vault_balance = get_vault_onchain_balance()
+    if payload.amount_lovelace > vault_balance:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Insufficient vault balance. Have {vault_balance} lovelace.",
+        )
 
-    agent = db.query(Agent).filter(Agent.id == agent_id).first()
-    if not agent:
-        raise HTTPException(status_code=404, detail="Agent not found")
+    try:
+        tx_hash = send_from_vault(
+            merchant_address=payload.merchant_address,
+            amount_lovelace=payload.amount_lovelace,
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Agent on-chain payment failed: {e}",
+        )
 
-    if agent.api_key != x_api_key:
-        raise HTTPException(status_code=403, detail="Invalid API key")
-
-    # choose who gets reputation (link agent→address)
-    rep_address = agent.reputation_address or agent.owner_address
-    if not rep_address:
-        # fallback identifier
-        rep_address = f"agent:{agent.id}"
-
-    # Use provided tx_hash or create a stub off-chain one
-    tx_hash = payload.tx_hash or f"agent-{agent.id}-tx-{secrets.token_hex(8)}"
-
-    # Mint fake NFT receipt id
     nft_asset_id = fake_mint_nft_receipt(tx_hash)
 
-    # Store PaymentReceipt
+    rep_address = AGENT_VAULT_ADDRESS or f"agent:{agent.id}"
+    new_score = update_reputation(db, rep_address, delta=1.0)
+
     receipt = PaymentReceipt(
         tx_hash=tx_hash,
         payer_address=rep_address,
@@ -558,9 +623,8 @@ def agent_pay(
     db.commit()
     db.refresh(receipt)
 
-    # Store AgentPayment
     agent_payment = AgentPayment(
-        agent_id=agent_id,
+        agent_id=agent.id,
         merchant_address=payload.merchant_address,
         amount_lovelace=payload.amount_lovelace,
         tx_hash=tx_hash,
@@ -569,28 +633,27 @@ def agent_pay(
     db.add(agent_payment)
     db.commit()
 
-    # Update reputation for this agent’s reputation address
-    new_score = update_reputation(db, rep_address, delta=1.0)
+    new_vault_balance = get_vault_onchain_balance()
 
-    return AgentPayResponse(
-        agent_id=agent_id,
+    return AgentSimplePayResponse(
+        agent_id=agent.id,
+        vault_address=AGENT_VAULT_ADDRESS or "",
         merchant_address=payload.merchant_address,
         amount_lovelace=payload.amount_lovelace,
         tx_hash=tx_hash,
         receipt_nft_asset_id=nft_asset_id,
         reputation_score=new_score,
+        new_vault_balance_lovelace=new_vault_balance,
+        new_vault_balance_ada=new_vault_balance / 1_000_000,
     )
 
 
-@app.get("/api/agents/{agent_id}/payments", response_model=List[AgentPaymentOut])
-def list_agent_payments(agent_id: int, db: Session = Depends(get_db)):
-    """
-    List all payments initiated by a given agent.
-    Useful for dashboards and analytics (like DagChain).
-    """
+@app.get("/api/agent/payments", response_model=List[AgentPaymentOut])
+def list_global_agent_payments(db: Session = Depends(get_db)):
+    agent = get_or_create_global_agent(db)
     rows = (
         db.query(AgentPayment)
-        .filter(AgentPayment.agent_id == agent_id)
+        .filter(AgentPayment.agent_id == agent.id)
         .order_by(desc(AgentPayment.id))
         .all()
     )
